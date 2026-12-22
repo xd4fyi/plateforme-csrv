@@ -20,9 +20,9 @@ Internet ──► Caddy (HTTPS, :443) ──► appli1-auth / appli1-api ─┐
 | 1 | Postgres partagé (avec pgvector) | ✅ terminée |
 | 2 | Caddy : adresses en HTTPS | ✅ terminée |
 | 3 | Première appli : Auth (GoTrue) + API (PostgREST) + script « nouvelle appli » | ✅ terminée |
-| 4 | Sauvegarde toutes les 20 min vers asrv + test de restauration | en cours |
-| 5 | Deuxième destination de sauvegarde, chiffrée | plan (serveur à choisir) |
-| 6 | Durcissement et supervision (alertes si une sauvegarde échoue) | plan |
+| 4 | Sauvegarde toutes les 20 min vers asrv + test de restauration | ✅ terminée |
+| 5 | Deuxième destination de sauvegarde, chiffrée (Backblaze B2) | reportée après les phases 6, 7 et 9 |
+| 6 | Durcissement et supervision (alertes si une sauvegarde échoue) | en cours |
 | 7 | Interface d'admin (Studio ou pgAdmin) par tunnel SSH | plan |
 | 8 | Migration de Squadd et StrataQuest | plus tard |
 | 9 | Plan de reprise : faire tourner la plateforme sur le Mac si csrv tombe, puis revenir | plan |
@@ -615,6 +615,17 @@ Fonctionnent : `supabase.auth` et `supabase.from(...)`. Pas encore installés : 
 
 ## Phase 4 — Sauvegarde toutes les 20 minutes vers asrv
 
+**Bilan au 22/12/2026 :**
+
+| Vérification | Résultat obtenu |
+|---|---|
+| Ouvrir un terminal sur asrv avec la clé de sauvegarde | ✅ `Demande refusée` |
+| Première sauvegarde manuelle | ✅ reçue sur asrv, 110 Ko |
+| Restauration dans `demo_essai` | ✅ 2 utilisateurs, 1 note, « secret de Alice » |
+| Lancement par systemd | ✅ `OK`, puis `Finished` |
+| Première sauvegarde automatique, à 20:40 UTC | ✅ arrivée sur asrv sans intervention |
+| Règle de tri installée sur asrv | ✅ toutes les heures, à la minute 17 |
+
 **Objectif :** pouvoir perdre csrv entièrement en ne perdant que 20 minutes de données au maximum, et **avoir prouvé** que la restauration marche.
 
 ```
@@ -759,6 +770,168 @@ Résultat sur le banc : Alice se reconnecte avec son ancien mot de passe et retr
 
 ---
 
+## Phase 6 — Alertes Telegram et durcissement
+
+**Objectif :** être prévenu sur ton téléphone quand quelque chose casse, au lieu de le découvrir trop tard.
+
+**Bilan au 22/12/2026 :** messages d'essai reçus des deux serveurs, tous les contrôles à `ok`, et une vraie panne (`docker stop demo-rest`) signalée par 🔴 puis ✅ sur le téléphone.
+
+**Principe : les deux serveurs se surveillent l'un l'autre.** Un serveur éteint ne peut pas prévenir qu'il est éteint.
+
+| Qui surveille | Quoi |
+|---|---|
+| **asrv** | L'arrivée des archives (alerte au-delà de 60 min), la réponse HTTPS de `demo` vue d'Internet, son disque |
+| **csrv** | L'envoi des sauvegardes (donc une panne d'asrv), les conteneurs arrêtés ou en mauvaise santé, son disque |
+
+Contrôle toutes les 5 minutes. L'alerte part au **2e échec de suite**, est rappelée toutes les 6 h, et un message ✅ annonce le retour à la normale.
+
+### 6.1 Créer le bot Telegram
+Dans Telegram :
+1. Cherche **@BotFather** (avec le badge bleu), envoie `/newbot`, puis choisis un nom et un identifiant finissant par `bot`.
+2. Il te donne un **jeton** du type `123456:ABC…`. C'est un secret : range-le dans ton gestionnaire de mots de passe, ne le colle nulle part ailleurs.
+3. Ouvre la conversation avec **ton** bot et envoie-lui `bonjour`. Sans ce message, il n'a pas le droit de t'écrire.
+
+### 6.2 Envoyer les fichiers
+Depuis le dossier `plateforme-csrv` du **Mac** :
+```bash
+scp -r surveillance GUIDE.md csrv:/srv/plateforme/
+```
+```bash
+scp -r surveillance asrv:/tmp/
+```
+
+### 6.3 Installer sur asrv
+Sur **asrv** :
+```bash
+cd /tmp/surveillance && sudo install -m 755 surveiller /usr/local/bin/
+```
+Saisis le jeton (rien ne s'affiche, c'est voulu) :
+```bash
+read -rsp "Jeton : " T; echo
+```
+Récupère l'identifiant de ta conversation :
+```bash
+C=$(printf 'url = "https://api.telegram.org/bot%s/getUpdates"\n' "$T" | curl -s -K - | python3 -c "import json,sys; print(json.load(sys.stdin)['result'][-1]['message']['chat']['id'])"); echo "Conversation : $C"
+```
+✅ Un nombre. En cas d'erreur `list index out of range`, renvoie `bonjour` au bot et recommence.
+
+Écris la configuration, lisible par root seul :
+```bash
+sudo install -m 600 /dev/null /etc/plateforme-alertes.env
+```
+```bash
+sed -e "s/^TELEGRAM_TOKEN=.*/TELEGRAM_TOKEN=$T/" -e "s/^TELEGRAM_CHAT=.*/TELEGRAM_CHAT=$C/" -e "s#^URLS=.*#URLS=https://demo-api.csrv.<domaine>/auth/v1/health#" alertes-asrv.env.example | sudo tee /etc/plateforme-alertes.env > /dev/null
+```
+Installe le service, sous le compte `sauvegarde`, le seul à pouvoir lire le dossier des archives :
+```bash
+sed 's/^Type=oneshot/Type=oneshot\nUser=sauvegarde/' plateforme-alertes.service | sudo tee /etc/systemd/system/plateforme-alertes.service > /dev/null
+```
+```bash
+sudo install -m 644 plateforme-alertes.timer /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now plateforme-alertes.timer
+```
+Envoie le message d'essai :
+```bash
+sudo bash -c 'set -a; . /etc/plateforme-alertes.env; surveiller essai'
+```
+✅ `👋 asrv : les alertes fonctionnent.` sur ton téléphone.
+```bash
+sudo systemctl start plateforme-alertes.service; sudo journalctl -u plateforme-alertes.service -n 6 --no-pager
+```
+✅ `ok` pour le disque, la sauvegarde et `demo-api…`.
+
+### 6.4 Installer sur csrv
+Sur **csrv**, même principe avec l'autre configuration :
+```bash
+cd /srv/plateforme/surveillance && sudo install -m 755 surveiller /usr/local/bin/
+```
+```bash
+read -rsp "Jeton : " T; echo
+```
+Remets le numéro de conversation trouvé à l'étape 6.3 :
+```bash
+C=NUMERO_DE_CONVERSATION
+```
+```bash
+sudo install -m 600 /dev/null /etc/plateforme-alertes.env
+```
+```bash
+sed -e "s/^TELEGRAM_TOKEN=.*/TELEGRAM_TOKEN=$T/" -e "s/^TELEGRAM_CHAT=.*/TELEGRAM_CHAT=$C/" alertes-csrv.env.example | sudo tee /etc/plateforme-alertes.env > /dev/null
+```
+```bash
+sed 's/^Type=oneshot/Type=oneshot\nUser=opc/' plateforme-alertes.service | sudo tee /etc/systemd/system/plateforme-alertes.service > /dev/null
+```
+```bash
+sudo install -m 644 plateforme-alertes.timer /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now plateforme-alertes.timer
+```
+```bash
+sudo systemctl start plateforme-alertes.service; journalctl -u plateforme-alertes.service -n 6 --no-pager
+```
+✅ `ok` pour le disque, l'envoi de la sauvegarde et les conteneurs.
+
+**Si l'envoi échoue :**
+
+| Erreur | Cause |
+|---|---|
+| `404` | Jeton mal collé : recommence depuis la saisie du jeton |
+| `400` | Jeton bon, mais numéro de conversation vide ou faux |
+| `list index out of range` (étape 6.3) | Jeton bon, mais tu n'as pas encore écrit au bot |
+
+### 6.5 Provoquer une vraie panne
+Une alarme qu'on n'a jamais entendue sonner ne prouve rien. Sur csrv, arrête l'API de `demo` et lance deux contrôles :
+```bash
+docker stop demo-rest && sudo systemctl start plateforme-alertes.service && sudo systemctl start plateforme-alertes.service
+```
+✅ `🔴 csrv : conteneurs. demo-rest (Exited…)` sur ton téléphone.
+```bash
+docker start demo-rest && sudo systemctl start plateforme-alertes.service
+```
+✅ `✅ csrv : rétabli, conteneurs`.
+
+### 6.6 Mises à jour de sécurité automatiques sur csrv
+asrv les a déjà. Sur csrv :
+```bash
+sudo dnf install -y dnf-automatic
+```
+```bash
+sudo sed -i -e 's/^upgrade_type.*/upgrade_type = security/' -e 's/^apply_updates.*/apply_updates = yes/' /etc/dnf/automatic.conf && grep -E '^(upgrade_type|apply_updates)' /etc/dnf/automatic.conf
+```
+✅ `security` et `yes`.
+```bash
+sudo systemctl enable --now dnf-automatic.timer
+```
+
+### 6.7 Resserrer SSH, sur les deux serveurs
+Les mots de passe sont déjà refusés partout. On ferme aussi la connexion directe en root et une fonction inutile.
+
+⚠️ **Garde ta session ouverte** pendant cette étape : si quelque chose se passe mal, elle te permet de revenir en arrière.
+```bash
+printf 'PermitRootLogin no\nX11Forwarding no\n' | sudo tee /etc/ssh/sshd_config.d/00-durcissement.conf && sudo sshd -t && echo "configuration valide"
+```
+Seulement si tu vois `configuration valide` :
+```bash
+sudo systemctl reload sshd 2>/dev/null || sudo systemctl reload ssh
+```
+```bash
+sudo sshd -T | grep -E '^(permitrootlogin|x11forwarding|passwordauthentication)'
+```
+✅ Trois fois `no`. Ouvre ensuite un **nouveau** terminal et reconnecte-toi, avant de fermer l'ancien.
+
+**Et fail2ban ?** Il bannit les adresses qui essaient des mots de passe. Les deux serveurs reçoivent plus de 1 000 tentatives par jour, mais aucune ne peut réussir, puisque seules les clés sont acceptées. Il n'apporterait surtout que des logs plus propres, au prix d'un dépôt de paquets en plus et d'un risque de se bannir soi-même. Choix : ne pas l'installer.
+
+### 6.8 Commiter
+Sur csrv :
+```bash
+cd /srv/plateforme && git add surveillance/ GUIDE.md && git status
+```
+✅ Seulement des `.env.example`, aucun `.env`.
+```bash
+git commit -m "Phase 6 : surveillance croisée, alertes Telegram et durcissement" && git push
+```
+
+**À chaque nouvelle appli :** ajoute son adresse à `URLS` dans `/etc/plateforme-alertes.env` sur asrv, séparée par une espace, avec des guillemets autour de l'ensemble.
+
+---
+
 ## Phases suivantes (le détail viendra au fur et à mesure)
 
 **Phase 5 — Deuxième destination.** Options, de la meilleure à la moins bonne :
@@ -768,8 +941,6 @@ Résultat sur le banc : Alice se reconnecte avec son ancien mot de passe et retr
 
 Avec B2 : ajouter une **règle de cycle de vie « ne garder que la dernière version »** sur le bucket. Sinon, les fichiers supprimés restent en versions cachées et continuent de compter dans les 10 Go.
 Dans tous les cas, **chiffrement avant envoi** avec `age`, pour que l'hébergeur ne puisse pas lire tes données.
-
-**Phase 6 — Durcissement et supervision.** fail2ban, mises à jour automatiques de sécurité, alerte (mail ou Telegram) si une sauvegarde échoue ou si le disque dépasse 80 %. Cette phase se branche sur le projet n°2 (le rapport matinal sur les serveurs).
 
 **Phase 7 — Admin.** Studio ou pgAdmin, accessible uniquement par tunnel SSH, jamais en public.
 

@@ -1,0 +1,12 @@
+[Unit]
+Description=Surveillance et alertes Telegram
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# L'utilisateur est précisé à l'installation : opc sur csrv, sauvegarde sur asrv.
+EnvironmentFile=/etc/plateforme-alertes.env
+StateDirectory=plateforme-alertes
+ExecStart=/bin/bash /usr/local/bin/surveiller
+TimeoutStartSec=3min

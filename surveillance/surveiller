@@ -1,0 +1,75 @@
+#!/bin/bash
+# Surveille un serveur et prévient sur Telegram. Même script sur csrv et asrv :
+# seul le fichier /etc/plateforme-alertes.env change. Lancé toutes les 5 minutes par systemd.
+#   surveiller          fait les contrôles
+#   surveiller essai    envoie un message de test
+set -uo pipefail
+ETAT="${STATE_DIRECTORY:-/tmp/plateforme-alertes}"; mkdir -p "$ETAT"
+RAPPEL=$((6 * 3600))                       # rappelle un problème non résolu toutes les 6 h
+SEUIL=2                                    # alerte au 2e échec de suite : évite les fausses alertes
+CODE=0
+
+envoyer() {
+  # Le jeton passe par l'entrée standard : il n'apparaît pas dans la liste des processus.
+  printf 'url = "%s/bot%s/sendMessage"\n' "${TELEGRAM_API:-https://api.telegram.org}" "$TELEGRAM_TOKEN" |
+    curl -fsS -o /dev/null --max-time 15 --retry 2 -K - \
+      --data-urlencode "chat_id=$TELEGRAM_CHAT" --data-urlencode "text=$1" ||
+    { echo "Envoi Telegram refusé (404 : jeton faux ; 400 : numéro de conversation faux ou vide ; autre : réseau)" >&2; CODE=1; return 1; }
+}
+
+# bilan <clé> <description> <problème, vide si tout va bien>
+bilan() {
+  local f="$ETAT/$1" n=0 dernier=0 t; t=$(date +%s)
+  [ -f "$f" ] && read -r n dernier < "$f"
+  if [ -z "$3" ]; then
+    # On n'oublie le problème que si le message « rétabli » est bien parti.
+    if [ "$dernier" -gt 0 ]; then envoyer "✅ $NOM : rétabli, $2" || return; fi
+    rm -f "$f"; echo "ok      $2"
+  else
+    n=$((n + 1)); echo "PROBLÈME $2 : $3 (échec n°$n)"
+    if [ $n -ge $SEUIL ] && [ $((t - dernier)) -ge $RAPPEL ]; then
+      envoyer "🔴 $NOM : $2. $3" && dernier=$t
+    fi
+    echo "$n $dernier" > "$f"
+  fi
+}
+
+if [ "${1:-}" = essai ]; then envoyer "👋 $NOM : les alertes fonctionnent." && echo "Message envoyé"; exit $CODE; fi
+
+# 1. Disque
+P=""; U=$(df -P / | awk 'NR==2 {sub("%","",$5); print $5}')
+[ "$U" -ge "${DISQUE_MAX:-80}" ] && P="Rempli à $U %"
+bilan disque "disque" "$P"
+
+# 2. Âge de la dernière archive reçue (asrv)
+if [ -n "${ARCHIVES:-}" ]; then
+  P=""; D=$(find "$ARCHIVES" -maxdepth 1 -name '*.tar' -printf '%T@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1)
+  if [ -z "$D" ]; then P="Aucune archive trouvée"; else
+    M=$((($(date +%s) - D) / 60)); [ $M -gt "${ARCHIVES_MAX_MIN:-60}" ] && P="Dernière archive reçue il y a $M minutes"; fi
+  bilan archives "sauvegarde" "$P"
+fi
+
+# 3. Adresses qui doivent répondre (asrv, donc vues depuis Internet)
+for URL in ${URLS:-}; do
+  H=${URL#https://}; H=${H%%/*}; P=""
+  C=$(curl -sS -o /dev/null --max-time 15 -w '%{http_code}' "$URL" 2>/dev/null)
+  [[ "$C" =~ ^[23] ]] || P="Réponse HTTP $C (000 = injoignable ou certificat invalide)"
+  bilan "url-$H" "$H" "$P"
+done
+
+# 4. Dernier envoi de sauvegarde (csrv). Détecte aussi une panne d'asrv.
+if [ -n "${SERVICE:-}" ]; then
+  P=""; R=$(systemctl show -p Result --value "$SERVICE")
+  [ "$R" = success ] || P="Dernier lancement en échec ($R). Voir : journalctl -u $SERVICE"
+  bilan service "envoi de la sauvegarde" "$P"
+fi
+
+# 5. Conteneurs (csrv)
+if [ "${CONTENEURS:-}" = 1 ]; then
+  P=""
+  if L=$(docker ps -a --format '{{.Names}}|{{.State}}|{{.Status}}' 2>&1); then
+    P=$(echo "$L" | awk -F'|' 'NF==3 && ($2 != "running" || $3 ~ /unhealthy/) {printf "%s%s (%s)", (n++ ? ", " : ""), $1, $3}')
+  else P="Docker ne répond pas"; fi
+  bilan conteneurs "conteneurs" "$P"
+fi
+exit $CODE
