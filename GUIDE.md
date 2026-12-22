@@ -17,8 +17,8 @@ Internet ──► Caddy (HTTPS, :443) ──► appli1-auth / appli1-api ─┐
 | Phase | Contenu | Statut |
 |---|---|---|
 | 0 | Préparer : DNS, ports, dossier Git, Docker sans sudo | ✅ terminée |
-| 1 | Postgres partagé (avec pgvector) | en cours |
-| 2 | Caddy : adresses en HTTPS | plan |
+| 1 | Postgres partagé (avec pgvector) | ✅ terminée |
+| 2 | Caddy : adresses en HTTPS | détaillée, en cours |
 | 3 | Première appli : Auth (GoTrue) + API (PostgREST) + script « nouvelle appli » | plan |
 | 4 | Sauvegarde toutes les 20 min vers asrv + test de restauration | plan |
 | 5 | Deuxième destination de sauvegarde, chiffrée | plan (serveur à choisir) |
@@ -130,7 +130,9 @@ dig +short test.csrv.<domaine>
 - Type de source `CIDR`, CIDR source `0.0.0.0/0` (tout Internet)
 - Protocole `TCP`, ports de destination `80,443`
 - *Sans conservation de statut* : **désactivé**. La règle reste donc *avec* conservation de statut, ce qui veut dire que les réponses sortent automatiquement.
-- Après l'enregistrement, vérifier que la liste affiche bien 80 et 443, et non « Tous ».
+- Valider avec le bouton **tout en bas du panneau**, puis vérifier que le tableau des règles d'entrée affiche bien une ligne `80` et une ligne `443`.
+
+⚠️ **Leçon apprise :** la règle Oracle avait été remplie mais n'apparaissait pas dans la liste de sécurité, et l'étape avait été cochée trop vite. Symptôme en phase 2 : Caddy répondait sur la VM (`curl http://localhost`), mais expirait depuis Internet, et Let's Encrypt affichait `Timeout during connect (likely firewall problem)`. L'indice décisif : les compteurs du pare-feu de la VM étaient à **0 paquet**, donc le blocage était en amont. Morale : un port n'est ouvert que lorsqu'on l'a testé **depuis l'extérieur**.
 
 **2. firewalld**, dans la VM :
 ```bash
@@ -178,7 +180,7 @@ Ne jamais contourner un blocage (pas de `--no-verify`). Si gitleaks bloque, c'es
 printf 'POSTGRES_PASSWORD=\nDOMAINE=\nIP_PUBLIQUE=\n' > .env.example
 ```
 
-**d) Créer le dépôt sur GitHub** : `xd4fyi/plateforme-csrv`, **Public**, sans README, sans `.gitignore` (on a déjà le nôtre), sans licence, avec SHA-1. Puis Settings → Advanced Security / Code security : **Secret scanning** et **Push protection** activés.
+**d) Créer le dépôt sur GitHub** : `xd4fyi/plateforme-csrv`, **Public**, sans README, sans `.gitignore` (on a déjà le nôtre), sans licence, avec SHA-1. Puis Settings → **Advanced Security** → section **Secret Protection**. C'est le nouveau nom de *Secret scanning* : elle est active quand le bouton affiche **Disable**. Vérifie aussi que **Push protection** est sur **On**.
 
 **e) Clé de déploiement** : une clé propre à csrv, qui ne peut écrire **que** dans ce dépôt.
 ```bash
@@ -295,9 +297,177 @@ Phase 1 terminée. Note dans `journal.md` ce que tu as appris et les problèmes 
 
 ---
 
-## Phases suivantes (le détail viendra au fur et à mesure)
+## Phase 2 — Caddy : la porte d'entrée en HTTPS
 
-**Phase 2 — Caddy.** Un conteneur Caddy dans le même réseau, et un `Caddyfile` avec une entrée par appli. Les certificats HTTPS sont automatiques (Let's Encrypt). Test avec une page « hello ».
+**Objectif :** installer **Caddy**, le seul service exposé sur Internet (ports 80 et 443). Il reçoit toutes les requêtes, obtient **tout seul** un certificat HTTPS pour chaque adresse, puis transmet chaque requête au bon conteneur selon le sous-domaine demandé. C'est ce qu'on appelle un **reverse proxy**.
+
+```
+navigateur ──https://hello.csrv.<domaine>──► Caddy :443 ──► réponse « Bonjour »   (phase 2)
+navigateur ──https://monappli-api.csrv.<domaine>──► Caddy ──► conteneurs de l'appli (phase 3)
+```
+
+**Glossaire express :**
+- **Reverse proxy** : un intermédiaire placé devant tes services. Le visiteur ne parle qu'à lui, jamais directement à Postgres ni à l'API.
+- **Certificat TLS / HTTPS** : il prouve au navigateur que le site est bien le tien et chiffre l'échange. Caddy l'obtient gratuitement auprès de **Let's Encrypt** et le renouvelle avant son expiration, tous les 90 jours.
+- **Challenge HTTP-01** : pour prouver que tu contrôles le domaine, Let's Encrypt appelle `http://<adresse>/.well-known/…` sur le port **80**. C'est pour ça que le port 80 doit rester ouvert, même si tout le trafic final passe en HTTPS.
+- **Snippet** : un bloc de configuration réutilisable, qu'on inclut avec `import`.
+
+**Organisation choisie :** un `Caddyfile` principal, et **un fichier par appli** dans `caddy/sites/`. Ajouter une appli revient à déposer un fichier et à recharger Caddy, sans toucher au reste. C'est ce que fera le script `nouvelle-appli.sh` de la phase 3.
+
+### 2.1 Ajouter le domaine dans `.env`
+```bash
+cd /srv/plateforme && echo "DOMAINE=csrv.<domaine>" >> .env && cat .env | cut -d= -f1
+```
+Remplace `<domaine>` par ton vrai domaine. Le `cut` n'affiche que les **noms** des variables, pas leurs valeurs. C'est une bonne habitude pour ne jamais afficher un secret à l'écran.
+✅ Tu dois voir `POSTGRES_PASSWORD` et `DOMAINE`.
+
+### 2.2 Créer les dossiers et le Caddyfile principal
+```bash
+mkdir -p caddy/sites && nano caddy/Caddyfile
+```
+Colle :
+```caddy
+# Options globales
+{
+	# Les certificats Let's Encrypt sont obtenus et renouvelés automatiquement.
+	admin localhost:2019
+}
+
+# Snippet : en-têtes de sécurité communs à tous les sites
+(securite) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+}
+
+# Snippet : journal d'accès au format JSON (lisible par une machine, utile en phase 6)
+(journal) {
+	log {
+		output stdout
+		format json
+	}
+}
+
+# Un fichier par appli
+import sites/*.caddy
+```
+Ce que fait chaque bloc :
+- `admin localhost:2019` : l'API d'administration de Caddy n'écoute qu'à l'intérieur du conteneur. Elle sert au rechargement sans coupure.
+- `Strict-Transport-Security` (HSTS) : demande au navigateur de n'utiliser **que** le HTTPS pour ce domaine pendant un an.
+- `nosniff`, `DENY`, `Referrer-Policy` : des protections classiques du navigateur, contre l'interprétation de fichiers comme du code, l'intégration dans une iframe pirate et les fuites d'URL.
+- `-Server` : supprime l'en-tête qui annonce « Caddy ». Inutile de dire à un attaquant ce qui tourne.
+
+### 2.3 Créer le site de test `hello`
+```bash
+nano caddy/sites/hello.caddy
+```
+Colle :
+```caddy
+hello.{$DOMAINE} {
+	import securite
+	import journal
+	respond "Bonjour depuis csrv : la plateforme répond en HTTPS." 200
+}
+```
+`{$DOMAINE}` est remplacé par la valeur de `.env` au démarrage. **Le dépôt public ne contient donc jamais ton vrai domaine.**
+
+### 2.4 Ajouter Caddy à `compose.yaml`
+```bash
+nano compose.yaml
+```
+Ajoute ce service **sous** `postgres:`, au même niveau d'indentation (2 espaces), avant la ligne `volumes:` du bas :
+```yaml
+  caddy:
+    image: caddy:2
+    container_name: caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAINE: ${DOMAINE}
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy/sites:/etc/caddy/sites:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks: [plateforme]
+```
+Puis, dans la section `volumes:` du bas, ajoute deux lignes pour qu'elle ressemble à ceci :
+```yaml
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:
+```
+Ce que fait chaque ligne :
+- `ports` : c'est le **seul** service qui publie des ports sur l'hôte. Postgres n'en publie aucun.
+- `:ro` (read-only) : Caddy peut lire sa configuration mais pas la modifier.
+- `caddy_data` : c'est là que sont stockés **les certificats**. Il ne faut pas le supprimer, car Let's Encrypt limite le nombre de certificats par semaine pour un même nom.
+- `networks: [plateforme]` : Caddy pourra joindre les conteneurs des applis par leur nom (phase 3).
+
+Vérifie que le fichier est valide :
+```bash
+docker compose config --quiet && echo "compose.yaml OK"
+```
+
+### 2.5 Démarrer Caddy
+```bash
+docker compose up -d && docker compose ps
+```
+✅ Tu dois voir `postgres` (healthy) et `caddy` (Up).
+```bash
+docker compose logs caddy | grep -iE "certificate obtained|error" | tail -5
+```
+✅ Après quelques secondes, une ligne `certificate obtained successfully` doit apparaître pour `hello.csrv…`.
+
+### 2.6 Tester depuis le Mac
+```bash
+curl -sI https://hello.csrv.<domaine> | head -12
+```
+✅ Tu dois voir `HTTP/2 200`, ainsi que les en-têtes `strict-transport-security`, `x-content-type-options` et `x-frame-options`, et **pas** d'en-tête `server: Caddy`.
+```bash
+curl -s https://hello.csrv.<domaine>
+```
+✅ Tu dois voir `Bonjour depuis csrv…`.
+```bash
+curl -sI http://hello.csrv.<domaine> | head -3
+```
+✅ Tu dois voir `308 Permanent Redirect` vers `https://`. Caddy redirige le HTTP vers le HTTPS automatiquement.
+
+✅ Obtenu le 22/12/2026 : `HTTP/2 200` avec les en-têtes de sécurité et sans en-tête `Server`, le message « Bonjour depuis csrv », et la redirection `308` vers HTTPS.
+
+Ouvre aussi l'adresse dans ton navigateur : le cadenas doit indiquer un certificat émis par **Let's Encrypt**.
+
+### 2.7 Apprendre à recharger sans coupure
+Quand tu modifies un fichier de `caddy/`, on recharge la configuration **sans redémarrer** le conteneur. Les visiteurs ne voient aucune coupure.
+```bash
+docker compose exec caddy caddy validate --config /etc/caddy/Caddyfile && docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile
+```
+`validate` vérifie d'abord la syntaxe. Si elle est fausse, le `reload` n'est pas lancé et l'ancienne configuration continue de tourner.
+
+### 2.8 Commiter
+```bash
+git add compose.yaml caddy/ && git status && git commit -m "Phase 2 : Caddy, reverse proxy HTTPS avec site de test" && git push
+```
+
+**En cas de problème :**
+
+| Symptôme | Cause probable |
+|---|---|
+| `curl` reste bloqué ou affiche `Connection refused` | La règle Oracle ou firewalld est manquante (étape 0.6) |
+| Les logs affichent `challenge failed` ou `timeout` | Le port 80 est bloqué ou le DNS ne pointe pas sur csrv |
+| Les logs affichent `rateLimited` | Trop d'essais : attendre, et **ne pas supprimer** `caddy_data` |
+| Les logs affichent `permission denied` sur `/etc/caddy` | Étiquetage SELinux : ajouter `,z` après `:ro` sur les deux montages |
+| Les logs affichent `unrecognized directive` | Une faute de frappe dans un `.caddy`, ou des espaces mélangés avec des tabulations |
+
+---
+
+## Phases suivantes (le détail viendra au fur et à mesure)
 
 **Phase 3 — Première appli.** Pour chaque appli : une base, un rôle Postgres qui ne voit que cette base, un secret JWT propre, un conteneur **GoTrue** (`/auth/v1`) et un conteneur **PostgREST** (`/rest/v1`), puis le calcul des clés `anon` et `service_role`. Test avec `supabase-js` depuis ton Mac. Tout cela sera ensuite automatisé dans un script `nouvelle-appli.sh <nom>`.
 

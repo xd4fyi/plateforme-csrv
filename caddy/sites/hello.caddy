@@ -1,0 +1,5 @@
+hello.{$DOMAINE} {
+	import securite
+	import journal
+	respond "Bonjour depuis csrv : la plateforme répond en HTTPS." 200
+}

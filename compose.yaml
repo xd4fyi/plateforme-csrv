@@ -16,9 +16,26 @@ services:
       interval: 10s
       retries: 5
     # Pas de section "ports" : Postgres n'est joignable que par les conteneurs du réseau "plateforme".
+  caddy:
+    image: caddy:2
+    container_name: caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAINE: ${DOMAINE}
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy/sites:/etc/caddy/sites:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks: [plateforme]
 
 volumes:
   pgdata:
+  caddy_data:
+  caddy_config:
 
 networks:
   plateforme:

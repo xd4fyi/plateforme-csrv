@@ -1,0 +1,27 @@
+# Options globales
+{
+	# Les certificats Let's Encrypt sont obtenus et renouvelés automatiquement.
+	admin localhost:2019
+}
+
+# Snippet : en-têtes de sécurité communs à tous les sites
+(securite) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+}
+
+# Snippet : journal d'accès au format JSON (lisible par une machine, utile en phase 6)
+(journal) {
+	log {
+		output stdout
+		format json
+	}
+}
+
+# Un fichier par appli
+import sites/*.caddy
