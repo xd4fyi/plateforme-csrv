@@ -4,6 +4,8 @@ services:
   postgres:
     image: pgvector/pgvector:pg17
     container_name: postgres
+    ports:
+      - "127.0.0.1:5432:5432"
     restart: unless-stopped
     environment:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
@@ -15,7 +17,7 @@ services:
       test: ["CMD-SHELL", "pg_isready -U postgres"]
       interval: 10s
       retries: 5
-    # Pas de section "ports" : Postgres n'est joignable que par les conteneurs du réseau "plateforme".
+    # 127.0.0.1 : joignable depuis csrv et par tunnel SSH, jamais depuis Internet.
   caddy:
     image: caddy:2
     container_name: caddy

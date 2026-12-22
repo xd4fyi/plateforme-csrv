@@ -22,8 +22,8 @@ Internet ──► Caddy (HTTPS, :443) ──► appli1-auth / appli1-api ─┐
 | 3 | Première appli : Auth (GoTrue) + API (PostgREST) + script « nouvelle appli » | ✅ terminée |
 | 4 | Sauvegarde toutes les 20 min vers asrv + test de restauration | ✅ terminée |
 | 5 | Deuxième destination de sauvegarde, chiffrée (Backblaze B2) | reportée après les phases 6, 7 et 9 |
-| 6 | Durcissement et supervision (alertes si une sauvegarde échoue) | en cours |
-| 7 | Interface d'admin (Studio ou pgAdmin) par tunnel SSH | plan |
+| 6 | Durcissement et supervision (alertes si une sauvegarde échoue) | ✅ terminée |
+| 7 | Interface d'admin (DBeaver) par tunnel SSH | ✅ terminée |
 | 8 | Migration de Squadd et StrataQuest | plus tard |
 | 9 | Plan de reprise : faire tourner la plateforme sur le Mac si csrv tombe, puis revenir | plan |
 
@@ -770,11 +770,11 @@ Résultat sur le banc : Alice se reconnecte avec son ancien mot de passe et retr
 
 ---
 
-## Phase 6 — Alertes Telegram et durcissement
+## Phase 6 — Alertes Telegram et durcissement ✅ terminée le 22/12/2026
 
 **Objectif :** être prévenu sur ton téléphone quand quelque chose casse, au lieu de le découvrir trop tard.
 
-**Bilan au 22/12/2026 :** messages d'essai reçus des deux serveurs, tous les contrôles à `ok`, et une vraie panne (`docker stop demo-rest`) signalée par 🔴 puis ✅ sur le téléphone.
+**Bilan au 22/12/2026 :** messages d'essai reçus des deux serveurs, tous les contrôles à `ok`, et une vraie panne (`docker stop demo-rest`) signalée par 🔴 puis ✅ sur le téléphone. SSH : `PermitRootLogin no`, mots de passe refusés, reconnexion vérifiée sur les deux serveurs.
 
 **Principe : les deux serveurs se surveillent l'un l'autre.** Un serveur éteint ne peut pas prévenir qu'il est éteint.
 
@@ -932,6 +932,88 @@ git commit -m "Phase 6 : surveillance croisée, alertes Telegram et durcissement
 
 ---
 
+## Phase 7 — Voir et modifier les bases avec une interface ✅ terminée le 22/12/2026
+
+**Bilan :** connexion de DBeaver réussie par le tunnel, port 5432 vérifié fermé depuis Internet.
+
+**Objectif :** parcourir les tables et modifier des lignes comme dans Supabase Studio, sans rien exposer sur Internet.
+
+**Choix :** une application sur le Mac (**DBeaver**, gratuite), reliée par un **tunnel SSH**. Rien de plus à installer, à mettre à jour ou à protéger sur le serveur, et une seule connexion montre toutes les bases. Supabase Studio et pgAdmin auraient consommé de la RAM en permanence et ajouté une page de connexion à défendre.
+
+```
+DBeaver (Mac) ─► localhost:15432 ══ tunnel SSH chiffré ══► csrv 127.0.0.1:5432 ─► Postgres
+```
+
+**Glossaire express :**
+- **Tunnel SSH** : un port du Mac relié à un port du serveur à travers la connexion SSH. Sans ta clé SSH, pas d'accès.
+- **`127.0.0.1`** : la machine elle-même. Un port ouvert sur cette adresse est invisible du reste du réseau.
+
+### 7.1 Ouvrir Postgres à csrv seulement
+Sur **csrv** :
+```bash
+cd /srv/plateforme && sed -i -e '/container_name: postgres/a\    ports:\n      - "127.0.0.1:5432:5432"' -e 's/# Pas de section "ports".*/# 127.0.0.1 : joignable depuis csrv et par tunnel SSH, jamais depuis Internet./' compose.yaml && git diff compose.yaml
+```
+✅ Deux lignes ajoutées (`ports:` et `127.0.0.1:5432:5432`) et un commentaire modifié. Ne lance la commande qu'une fois.
+
+⚠️ Le `127.0.0.1` est essentiel. Avec `5432:5432` seul, Docker ouvrirait le port sur toutes les adresses en passant **devant** firewalld.
+
+Applique (les applis sont coupées quelques secondes) :
+```bash
+docker compose up -d postgres && sleep 12 && docker compose ps postgres
+```
+✅ `healthy`, avec `127.0.0.1:5432->5432/tcp`.
+
+### 7.2 Vérifier depuis l'extérieur
+Depuis le **Mac**, sans tunnel :
+```bash
+nc -z -w 5 <IP_PUBLIQUE> 5432 && echo "DANGER : ouvert" || echo "OK : fermé depuis Internet"
+```
+✅ `OK : fermé depuis Internet`.
+
+### 7.3 Installer DBeaver, sur le Mac
+```bash
+brew install --cask dbeaver-community
+```
+
+### 7.4 Ouvrir le tunnel
+Dans un terminal du Mac, à laisser ouvert tant que tu utilises DBeaver :
+```bash
+ssh -N -L 15432:127.0.0.1:5432 csrv
+```
+✅ Rien ne s'affiche et la commande ne rend pas la main : le tunnel est ouvert. `Ctrl+C` le ferme.
+
+### 7.5 Se connecter
+Dans DBeaver : **Nouvelle connexion** → **PostgreSQL**, puis :
+
+| Champ | Valeur |
+|---|---|
+| Hôte | `localhost` |
+| Port | `15432` |
+| Base de données | `postgres` |
+| Afficher toutes les bases de données | **coché** |
+| Utilisateur | `postgres` |
+| Mot de passe | `POSTGRES_PASSWORD`, dans ton gestionnaire de mots de passe |
+
+Clique sur **Tester la connexion** (DBeaver propose de télécharger le pilote PostgreSQL : accepte), puis **Terminer**.
+
+Ouvre ensuite `demo` → `Schemas` → `public` → `Tables` → `notes` (double-clic) → onglet **Data** (*Données* en français).
+✅ « secret de Alice ».
+
+⚠️ **Tu es connecté en super-administrateur.** La RLS ne s'applique pas à toi : tu vois et peux effacer les données de tout le monde. Avant une suppression ou une modification en masse, lance une sauvegarde sur csrv : `./sauvegarde/sauvegarder.sh`.
+
+Une table créée ici dans `public` reçoit automatiquement la RLS, comme en ligne de commande. Il te reste à écrire ses règles (`CREATE POLICY`), sinon l'appli n'y verra rien.
+
+### 7.6 Commiter
+Sur csrv :
+```bash
+git add compose.yaml GUIDE.md && git status
+```
+```bash
+git commit -m "Phase 7 : administration par tunnel SSH" && git push
+```
+
+---
+
 ## Phases suivantes (le détail viendra au fur et à mesure)
 
 **Phase 5 — Deuxième destination.** Options, de la meilleure à la moins bonne :
@@ -941,8 +1023,6 @@ git commit -m "Phase 6 : surveillance croisée, alertes Telegram et durcissement
 
 Avec B2 : ajouter une **règle de cycle de vie « ne garder que la dernière version »** sur le bucket. Sinon, les fichiers supprimés restent en versions cachées et continuent de compter dans les 10 Go.
 Dans tous les cas, **chiffrement avant envoi** avec `age`, pour que l'hébergeur ne puisse pas lire tes données.
-
-**Phase 7 — Admin.** Studio ou pgAdmin, accessible uniquement par tunnel SSH, jamais en public.
 
 **Phase 8 — Migration.** Squadd et StrataQuest passent de Supabase cloud à csrv (`pg_dump`, puis restauration, puis bascule des URL et des clés). Cela libère les deux places gratuites de Supabase.
 
