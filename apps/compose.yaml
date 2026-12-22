@@ -1,0 +1,50 @@
+# Modèle commun à TOUTES les applis : seul le fichier <nom>.env change.
+# Lancé par nouvelle-appli.sh : docker compose -p <nom> --env-file apps/<nom>.env -f apps/compose.yaml up -d
+
+services:
+  # Inscription, connexion, jetons. C'est le /auth/v1 de Supabase (GoTrue).
+  auth:
+    image: supabase/auth:v2.200.0
+    container_name: ${APP}-auth
+    restart: unless-stopped
+    environment:
+      GOTRUE_API_HOST: 0.0.0.0
+      GOTRUE_API_PORT: 9999
+      API_EXTERNAL_URL: https://${APP}-api.${DOMAINE}/auth/v1
+      GOTRUE_SITE_URL: ${SITE_URL}
+      GOTRUE_DB_DRIVER: postgres
+      GOTRUE_DB_DATABASE_URL: postgres://${APP}_auth:${AUTH_DB_PASSWORD}@postgres:5432/${APP}
+      GOTRUE_DB_MAX_POOL_SIZE: 5
+      GOTRUE_JWT_SECRET: ${JWT_SECRET}
+      GOTRUE_JWT_EXP: 3600
+      GOTRUE_JWT_AUD: authenticated
+      GOTRUE_JWT_DEFAULT_GROUP_NAME: authenticated
+      GOTRUE_JWT_ADMIN_ROLES: service_role
+      GOTRUE_DISABLE_SIGNUP: ${DISABLE_SIGNUP}
+      GOTRUE_EXTERNAL_EMAIL_ENABLED: "true"
+      GOTRUE_MAILER_AUTOCONFIRM: ${MAILER_AUTOCONFIRM}
+      GOTRUE_PASSWORD_MIN_LENGTH: 10
+      # En-têtes que supabase-js envoie depuis un navigateur (CORS).
+      GOTRUE_CORS_ALLOWED_HEADERS: apikey,x-client-info,x-supabase-api-version
+    mem_limit: 256m
+    security_opt: ["no-new-privileges:true"]
+    networks: [plateforme]
+
+  # Transforme les tables en API REST. C'est le /rest/v1 de Supabase.
+  rest:
+    image: postgrest/postgrest:v16.8
+    container_name: ${APP}-rest
+    restart: unless-stopped
+    environment:
+      PGRST_DB_URI: postgres://${APP}_api:${API_DB_PASSWORD}@postgres:5432/${APP}
+      PGRST_DB_SCHEMAS: public
+      PGRST_DB_ANON_ROLE: anon
+      PGRST_DB_POOL: 5
+      PGRST_JWT_SECRET: ${JWT_SECRET}
+    mem_limit: 256m
+    security_opt: ["no-new-privileges:true"]
+    networks: [plateforme]
+
+networks:
+  plateforme:
+    external: true

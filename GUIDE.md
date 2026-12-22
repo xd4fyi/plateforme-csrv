@@ -18,8 +18,8 @@ Internet ──► Caddy (HTTPS, :443) ──► appli1-auth / appli1-api ─┐
 |---|---|---|
 | 0 | Préparer : DNS, ports, dossier Git, Docker sans sudo | ✅ terminée |
 | 1 | Postgres partagé (avec pgvector) | ✅ terminée |
-| 2 | Caddy : adresses en HTTPS | détaillée, en cours |
-| 3 | Première appli : Auth (GoTrue) + API (PostgREST) + script « nouvelle appli » | plan |
+| 2 | Caddy : adresses en HTTPS | ✅ terminée |
+| 3 | Première appli : Auth (GoTrue) + API (PostgREST) + script « nouvelle appli » | en cours |
 | 4 | Sauvegarde toutes les 20 min vers asrv + test de restauration | plan |
 | 5 | Deuxième destination de sauvegarde, chiffrée | plan (serveur à choisir) |
 | 6 | Durcissement et supervision (alertes si une sauvegarde échoue) | plan |
@@ -467,9 +467,144 @@ git add compose.yaml caddy/ && git status && git commit -m "Phase 2 : Caddy, rev
 
 ---
 
-## Phases suivantes (le détail viendra au fur et à mesure)
+## Phase 3 — Première appli : Auth + API
 
-**Phase 3 — Première appli.** Pour chaque appli : une base, un rôle Postgres qui ne voit que cette base, un secret JWT propre, un conteneur **GoTrue** (`/auth/v1`) et un conteneur **PostgREST** (`/rest/v1`), puis le calcul des clés `anon` et `service_role`. Test avec `supabase-js` depuis ton Mac. Tout cela sera ensuite automatisé dans un script `nouvelle-appli.sh <nom>`.
+**Objectif :** avec une seule commande, `./nouvelle-appli.sh demo`, obtenir l'équivalent d'un projet Supabase : une base, des comptes utilisateurs, une API REST et une adresse HTTPS.
+
+```
+supabase-js ──► https://demo-api.csrv.<domaine>
+                   ├── /auth/v1 ──► demo-auth (GoTrue)    ──┐
+                   └── /rest/v1 ──► demo-rest (PostgREST) ──┴──► Postgres, base "demo"
+```
+
+**Glossaire express :**
+- **JWT** : un jeton signé que l'appli envoie à chaque requête. Il dit qui tu es et avec quel rôle. Sans le secret de l'appli, impossible d'en fabriquer un faux.
+- **`anon`** : le rôle d'un visiteur. Sa clé (`ANON_KEY`) est faite pour être mise dans le code de l'appli.
+- **`authenticated`** : le rôle d'un utilisateur connecté.
+- **`service_role`** : le rôle administrateur, qui **ignore toutes les règles**. Sa clé reste sur un serveur, jamais dans une appli ou un site.
+- **RLS** (*Row Level Security*) : des règles, dans Postgres, qui décident quelles **lignes** chacun peut lire ou écrire. La clé `anon` étant publique, c'est la RLS qui protège les données.
+
+### 3.1 Récupérer les fichiers
+Depuis le dossier `plateforme-csrv` du **Mac** :
+```bash
+scp -r apps nouvelle-appli.sh GUIDE.md csrv:/srv/plateforme/
+```
+
+| Fichier | Rôle |
+|---|---|
+| `apps/compose.yaml` | Le modèle des 2 conteneurs (Auth et API), commun à toutes les applis |
+| `apps/schema.sql` | Prépare la base : rôles, cloisonnement, RLS automatique |
+| `nouvelle-appli.sh` | Enchaîne tout : secrets, base, conteneurs, adresse |
+| `apps/<nom>.env` | Les secrets d'une appli. Créé par le script, **jamais commité** |
+
+### 3.2 Lire avant de lancer
+Sur csrv :
+```bash
+cd /srv/plateforme && less apps/schema.sql
+```
+(`q` pour quitter.) Trois choses à repérer, ce sont celles qu'on te demandera en entretien :
+1. **Le cloisonnement** (bloc 3) : `REVOKE ALL … FROM PUBLIC`. Par défaut, Postgres laisse n'importe quel compte entrer dans n'importe quelle base.
+2. **La RLS automatique** (bloc 7) : chaque nouvelle table de `public` est verrouillée dès sa création. Un oubli bloque l'accès au lieu de tout exposer.
+3. **Le rechargement** (bloc 8) : l'API est prévenue dès que tu changes une table.
+
+### 3.3 Supprimer la base de test de la phase 1
+Elle ne contient que l'essai de pgvector.
+```bash
+docker exec postgres psql -U postgres -c "DROP DATABASE test_plateforme;"
+```
+
+### 3.4 Créer l'appli `demo`
+```bash
+./nouvelle-appli.sh demo
+```
+✅ 5 étapes, puis `Prêt : https://demo-api.csrv.<domaine>`.
+```bash
+docker ps --format "table {{.Names}}\t{{.Status}}"
+```
+✅ `demo-auth` et `demo-rest` sont `Up`, à côté de `postgres`, `caddy` et `minikube`.
+
+Le script peut être relancé sans danger : il conserve les secrets et les données. C'est aussi ainsi qu'on applique un changement dans `apps/demo.env`.
+
+### 3.5 Créer une table et sa règle
+```bash
+docker exec postgres psql -U postgres -d demo -c "CREATE TABLE notes (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, user_id uuid NOT NULL DEFAULT auth.uid() REFERENCES auth.users, texte text NOT NULL);"
+```
+```bash
+docker exec postgres psql -U postgres -d demo -c "CREATE POLICY proprietaire ON notes FOR ALL TO authenticated USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());"
+```
+La règle dit : un utilisateur connecté ne voit et ne modifie que **ses** lignes. `auth.uid()` est l'identifiant lu dans son jeton.
+
+### 3.6 Tester avec deux utilisateurs
+Prépare des raccourcis, sans afficher les clés :
+```bash
+U="https://demo-api.$(grep '^DOMAINE=' .env | cut -d= -f2-)"; A=$(grep '^ANON_KEY=' apps/demo.env | cut -d= -f2-); P=$(openssl rand -hex 10)
+```
+```bash
+inscrire() { curl -s "$U/auth/v1/signup" -H "apikey: $A" -H "Content-Type: application/json" -d "{\"email\":\"$1@example.com\",\"password\":\"$P\"}" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('access_token') or d)"; }
+```
+Inscris Alice et Bob :
+```bash
+ALICE=$(inscrire alice); BOB=$(inscrire bob); echo "jetons : ${#ALICE} et ${#BOB} caractères"
+```
+✅ Deux nombres autour de 700. Un nombre bien plus petit signale une erreur : `echo "$ALICE"` l'affiche.
+
+Alice écrit une note :
+```bash
+curl -s "$U/rest/v1/notes" -H "Authorization: Bearer $ALICE" -H "Content-Type: application/json" -H "Prefer: return=representation" -d '{"texte":"secret de Alice"}'; echo
+```
+✅ La note est renvoyée, avec son `id`.
+
+Qui peut la lire ?
+```bash
+for QUI in ALICE BOB A; do echo "$QUI : $(curl -s "$U/rest/v1/notes?select=texte" -H "Authorization: Bearer ${!QUI}")"; done
+```
+✅ `ALICE` voit sa note, `BOB` et `A` (le visiteur anonyme) reçoivent `[]`. **C'est le test le plus important de la phase.**
+
+### 3.7 Vérifier le cloisonnement entre applis
+Le compte de `demo` essaie d'entrer dans la base `postgres` :
+```bash
+docker exec -e PGPASSWORD="$(grep '^API_DB_PASSWORD=' apps/demo.env | cut -d= -f2-)" postgres psql -h postgres -U demo_api -d postgres -c "SELECT 1"
+```
+✅ `User does not have CONNECT privilege`. Ici, l'erreur est le bon résultat.
+
+### 3.8 Fermer les inscriptions de `demo`
+`demo` est sur Internet et accepte les inscriptions sans confirmer l'e-mail. Pratique pour tester, à ne pas laisser ouvert :
+```bash
+sed -i 's/^DISABLE_SIGNUP=.*/DISABLE_SIGNUP=true/' apps/demo.env && ./nouvelle-appli.sh demo
+```
+```bash
+inscrire charlie
+```
+✅ `Signups not allowed for this instance`.
+
+Une vraie appli aura besoin d'un serveur d'envoi d'e-mails (SMTP) pour confirmer les adresses et réinitialiser les mots de passe. À brancher avant d'avoir de vrais utilisateurs.
+
+### 3.9 Sauvegarder les secrets et commiter
+Copie le contenu de `apps/demo.env` dans ton gestionnaire de mots de passe : sans lui, impossible de reprendre l'appli ailleurs (phase 9).
+```bash
+git add apps/compose.yaml apps/schema.sql nouvelle-appli.sh caddy/ GUIDE.md && git status
+```
+✅ **Aucun** fichier `apps/*.env` dans la liste.
+```bash
+git commit -m "Phase 3 : back-end par appli (Auth, API, RLS) en une commande" && git push
+```
+
+### Utiliser l'appli dans du code
+Identique à Supabase, seules l'URL et la clé changent :
+```js
+import { createClient } from '@supabase/supabase-js'
+const supabase = createClient('https://demo-api.csrv.<domaine>', ANON_KEY)
+```
+Fonctionnent : `supabase.auth` et `supabase.from(...)`. Pas encore installés : Storage, Realtime et Edge Functions.
+
+⚠️ **Leçons apprises** (trouvées sur un banc de test local, avant csrv) :
+- **CORS** : tout marchait avec `curl`, mais un navigateur aurait été refusé, car Auth n'autorisait pas l'en-tête `apikey`. `curl` ne vérifie pas le CORS, il ne peut donc pas révéler ce problème.
+- **Cloisonnement** : protéger la base de l'appli ne suffisait pas, son compte pouvait encore entrer dans la base `postgres`.
+- **RAM** : environ 30 Mo par appli au repos, mesurés sur le banc, contre 100 Mo estimés au départ.
+
+---
+
+## Phases suivantes (le détail viendra au fur et à mesure)
 
 **Phase 4 — Sauvegarde toutes les 20 minutes vers asrv.**
 - Sur asrv (Ubuntu, 35 Go libres) : un utilisateur dédié `backup` et une clé SSH qui **ne peut faire que du rsync** dans son dossier, rien d'autre.
