@@ -1,0 +1,19 @@
+#!/bin/bash
+# Installé sur le serveur de sauvegarde (/usr/local/bin), lancé une fois par heure.
+# Garde tout pendant 24 h, puis la dernière archive de chaque jour pendant 14 jours.
+# L'âge se compte depuis la DERNIÈRE archive reçue : si les sauvegardes s'arrêtent, rien n'est effacé.
+# SIMULATION=1 trier-sauvegardes : affiche ce qui serait effacé, sans rien effacer.
+set -euo pipefail
+cd "${DOSSIER:-/srv/sauvegardes}"
+shopt -s nullglob
+T=([0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9].tar)
+[ ${#T[@]} -gt 0 ] || exit 0
+instant() { local h=${1:11:6}; date -u -d "${1:0:10} ${h:0:2}:${h:2:2}:${h:4:2}" +%s; }
+REF=$(instant "${T[-1]}")
+for ((i = 0; i < ${#T[@]} - 1; i++)); do
+  F=${T[i]}; AGE=$((REF - $(instant "$F")))
+  [ $AGE -le 86400 ] && continue
+  # Dernière du jour si l'archive suivante porte une autre date.
+  [ $AGE -le 1209600 ] && [ "${F:0:10}" != "${T[i+1]:0:10}" ] && continue
+  if [ -n "${SIMULATION:-}" ]; then echo "à effacer : $F"; else rm -f -- "$F"; fi
+done

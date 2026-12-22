@@ -19,8 +19,8 @@ Internet ──► Caddy (HTTPS, :443) ──► appli1-auth / appli1-api ─┐
 | 0 | Préparer : DNS, ports, dossier Git, Docker sans sudo | ✅ terminée |
 | 1 | Postgres partagé (avec pgvector) | ✅ terminée |
 | 2 | Caddy : adresses en HTTPS | ✅ terminée |
-| 3 | Première appli : Auth (GoTrue) + API (PostgREST) + script « nouvelle appli » | en cours |
-| 4 | Sauvegarde toutes les 20 min vers asrv + test de restauration | plan |
+| 3 | Première appli : Auth (GoTrue) + API (PostgREST) + script « nouvelle appli » | ✅ terminée |
+| 4 | Sauvegarde toutes les 20 min vers asrv + test de restauration | en cours |
 | 5 | Deuxième destination de sauvegarde, chiffrée | plan (serveur à choisir) |
 | 6 | Durcissement et supervision (alertes si une sauvegarde échoue) | plan |
 | 7 | Interface d'admin (Studio ou pgAdmin) par tunnel SSH | plan |
@@ -467,7 +467,16 @@ git add compose.yaml caddy/ && git status && git commit -m "Phase 2 : Caddy, rev
 
 ---
 
-## Phase 3 — Première appli : Auth + API
+## Phase 3 — Première appli : Auth + API ✅ terminée le 22/12/2026
+
+**Bilan :**
+
+| Vérification sur csrv | Résultat obtenu |
+|---|---|
+| Création de `demo` en une commande | ✅ Auth et API répondent en HTTPS depuis Internet |
+| Alice, Bob et un anonyme envoient la même requête | ✅ Alice voit sa note, les deux autres reçoivent `[]` |
+| Le compte de `demo` tente d'entrer dans la base `postgres` | ✅ `User does not have CONNECT privilege` |
+| Inscription après fermeture | ✅ `signup_disabled` (code 422) |
 
 **Objectif :** avec une seule commande, `./nouvelle-appli.sh demo`, obtenir l'équivalent d'un projet Supabase : une base, des comptes utilisateurs, une API REST et une adresse HTTPS.
 
@@ -604,15 +613,153 @@ Fonctionnent : `supabase.auth` et `supabase.from(...)`. Pas encore installés : 
 
 ---
 
-## Phases suivantes (le détail viendra au fur et à mesure)
+## Phase 4 — Sauvegarde toutes les 20 minutes vers asrv
 
-**Phase 4 — Sauvegarde toutes les 20 minutes vers asrv.**
-- Sur asrv (Ubuntu, 35 Go libres) : un utilisateur dédié `backup` et une clé SSH qui **ne peut faire que du rsync** dans son dossier, rien d'autre.
-- Sur csrv : un script qui lance `pg_dump -Fc` sur chaque base, puis `pg_dumpall --globals-only` pour les rôles, compresse le tout, l'envoie par rsync et nettoie les anciennes copies.
-- Un **timer systemd** déclenche le script toutes les 20 minutes. Il est plus fiable que cron et ses logs sont lisibles avec `journalctl`.
-- Rétention proposée : toutes les sauvegardes des dernières 24 h (72), puis une par jour pendant 14 jours.
-- **Test de restauration obligatoire.** Une sauvegarde jamais restaurée n'est pas une sauvegarde.
-- Plus tard, en option : pgBackRest ou WAL-G pour revenir à la seconde près (PITR).
+**Objectif :** pouvoir perdre csrv entièrement en ne perdant que 20 minutes de données au maximum, et **avoir prouvé** que la restauration marche.
+
+```
+csrv, toutes les 20 min                               asrv
+pg_dump de chaque base ─► archive.tar ──SSH──► recevoir-sauvegarde ─► /srv/sauvegardes
+                          (copie locale 24 h)  (ajoute, rien d'autre)  24 h complètes + 1 par jour sur 14 jours
+```
+
+**Glossaire express :**
+- **RPO** : la quantité de données qu'on accepte de perdre. Ici, 20 minutes.
+- **RTO** : le temps nécessaire pour tout remettre en marche. À mesurer en phase 9.
+- **`pg_dump`** : exporte une base dans un fichier cohérent, sans interrompre les applis.
+- **Commande forcée** : dans `authorized_keys`, on peut imposer la seule commande qu'une clé SSH a le droit de lancer.
+- **Timer systemd** : le planificateur de Linux. Contrairement à cron, il garde les logs et rattrape une exécution manquée.
+
+**Pourquoi « ajouter, rien d'autre » :** un pirate ou un rançongiciel qui prend csrv cherche d'abord à détruire les sauvegardes. Avec cette clé, il ne peut ni les lire, ni les effacer, ni les remplacer. C'est asrv qui nomme les archives et fait le ménage.
+
+| Fichier (dossier `sauvegarde/`) | Où il tourne | Rôle |
+|---|---|---|
+| `sauvegarder.sh` | csrv | Exporte, vérifie, archive, envoie |
+| `plateforme-sauvegarde.service` et `.timer` | csrv | Le lancent toutes les 20 minutes |
+| `recevoir-sauvegarde` | asrv | Reçoit une archive et vérifie son empreinte |
+| `trier-sauvegardes` | asrv | Efface les archives trop anciennes |
+| `restaurer.sh` | csrv ou Mac | Restaure dans une base **neuve**, n'écrase jamais |
+
+### 4.1 Envoyer les fichiers
+Depuis le dossier `plateforme-csrv` du **Mac** :
+```bash
+scp -r sauvegarde GUIDE.md csrv:/srv/plateforme/
+```
+```bash
+scp sauvegarde/recevoir-sauvegarde sauvegarde/trier-sauvegardes asrv:/tmp/
+```
+
+### 4.2 Sur csrv : créer la clé de sauvegarde
+Une clé dédiée, qui ne sert à rien d'autre :
+```bash
+ssh-keygen -t ed25519 -f ~/.ssh/sauvegarde_asrv -N "" -C csrv-sauvegarde && cat ~/.ssh/sauvegarde_asrv.pub
+```
+Garde la ligne `ssh-ed25519 …` affichée pour l'étape suivante.
+```bash
+printf 'Host sauvegarde-asrv\n  HostName <IP_ASRV>\n  User sauvegarde\n  IdentityFile ~/.ssh/sauvegarde_asrv\n  IdentitiesOnly yes\n' >> ~/.ssh/config
+```
+
+### 4.3 Sur asrv : préparer la réception
+Depuis le Mac, `ssh asrv`. Installe les deux scripts, propriété de root :
+```bash
+sudo install -m 755 -o root -g root /tmp/recevoir-sauvegarde /tmp/trier-sauvegardes /usr/local/bin/
+```
+Crée le compte dédié, sans mot de passe, et son dossier :
+```bash
+sudo useradd --system --create-home --home-dir /var/lib/sauvegarde --shell /bin/bash sauvegarde
+```
+```bash
+sudo install -d -m 700 -o sauvegarde -g sauvegarde /srv/sauvegardes /var/lib/sauvegarde/.ssh
+```
+Autorise la clé de csrv, **limitée à une seule commande**. Remplace `COLLE_LA_CLE_ICI` par la ligne de l'étape 4.2, en gardant les apostrophes :
+```bash
+echo 'restrict,command="/usr/local/bin/recevoir-sauvegarde" COLLE_LA_CLE_ICI' | sudo -u sauvegarde tee /var/lib/sauvegarde/.ssh/authorized_keys
+```
+```bash
+sudo chmod 600 /var/lib/sauvegarde/.ssh/authorized_keys
+```
+Programme le ménage, une fois par heure :
+```bash
+echo '17 * * * * sauvegarde /usr/local/bin/trier-sauvegardes' | sudo tee /etc/cron.d/trier-sauvegardes
+```
+
+### 4.4 Sur csrv : prouver que la clé est bridée
+```bash
+ssh sauvegarde-asrv
+```
+La première fois, SSH demande si tu fais confiance au serveur : réponds `yes`.
+✅ `Demande refusée`, et tu restes sur csrv. Si tu obtiens une invite sur asrv, la clé n'est pas bridée : arrête-toi là.
+
+### 4.5 Première sauvegarde, à la main
+```bash
+cd /srv/plateforme && ./sauvegarde/sauvegarder.sh
+```
+✅ `Reçu : <date>.tar`, puis `OK <date> : 1 base(s), … octets`. Les dates sont en UTC.
+
+Sur **asrv** :
+```bash
+sudo ls -lh /srv/sauvegardes
+```
+✅ L'archive y est.
+
+### 4.6 Tester la restauration
+Une sauvegarde jamais restaurée n'est qu'un espoir. Sur csrv, on restaure la dernière archive dans une base d'essai, à côté de la vraie :
+```bash
+./sauvegarde/restaurer.sh "$(ls backups/*.tar | tail -1)" demo
+```
+✅ `Base demo_essai restaurée`, avec 2 utilisateurs (Alice et Bob) et 1 note.
+```bash
+docker exec postgres psql -U postgres -d demo_essai -c "SELECT texte FROM notes;"
+```
+✅ `secret de Alice`.
+
+Supprime ensuite la base d'essai (vérifie bien le `_essai`) :
+```bash
+docker exec postgres psql -U postgres -c "DROP DATABASE demo_essai;"
+```
+
+### 4.7 Automatiser
+```bash
+sudo install -m 644 sauvegarde/plateforme-sauvegarde.service sauvegarde/plateforme-sauvegarde.timer /etc/systemd/system/
+```
+```bash
+sudo systemctl daemon-reload && sudo systemctl enable --now plateforme-sauvegarde.timer
+```
+Lance une fois le service lui-même, pour vérifier qu'il marche aussi sans toi :
+```bash
+sudo systemctl start plateforme-sauvegarde.service; journalctl -u plateforme-sauvegarde.service -n 8 --no-pager
+```
+✅ Une ligne `OK …`, puis `Finished`.
+```bash
+systemctl list-timers plateforme-sauvegarde.timer --no-pager
+```
+✅ `NEXT` tombe à `:00`, `:20` ou `:40`. Attends ce moment, puis vérifie sur asrv qu'une nouvelle archive est arrivée **toute seule**.
+
+### 4.8 Commiter
+```bash
+git add sauvegarde/ GUIDE.md && git status
+```
+✅ Ni `backups/`, ni `.env`.
+```bash
+git commit -m "Phase 4 : sauvegarde toutes les 20 min vers un serveur distant en ajout seul" && git push
+```
+
+### Ce que cette phase ne couvre pas encore
+- **Les secrets** (`.env` et `apps/*.env`) ne sont pas dans les archives : ils sont dans le gestionnaire de mots de passe.
+- **Les archives ne sont pas chiffrées sur asrv** : quelqu'un qui y serait administrateur pourrait lire les données. Le chiffrement arrive en phase 5.
+- **Personne n'est prévenu si une sauvegarde échoue** : c'est la phase 6. D'ici là, jette un œil à `systemctl list-timers`.
+
+### Reconstruction complète, testée sur un banc local
+Sur un Postgres vierge, avec les `.env` remis en place :
+1. Les comptes : `tar xOf archive.tar comptes.sql | docker exec -i postgres psql -U postgres -q`. L'erreur `role "postgres" already exists` est normale.
+2. Chaque base : `./sauvegarde/restaurer.sh archive.tar demo demo`
+3. Chaque appli : `./nouvelle-appli.sh demo`
+
+Résultat sur le banc : Alice se reconnecte avec son ancien mot de passe et retrouve sa note, Bob ne la voit toujours pas. 7 secondes pour deux petites bases. Cela servira de base à la phase 9.
+
+---
+
+## Phases suivantes (le détail viendra au fur et à mesure)
 
 **Phase 5 — Deuxième destination.** Options, de la meilleure à la moins bonne :
 1. **Hetzner Storage Box** (environ 4 €/mois, en Allemagne) ou **Backblaze B2** (10 Go gratuits), via `rclone`. C'est un autre fournisseur et un autre pays : le vrai « hors site ».

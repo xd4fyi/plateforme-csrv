@@ -1,0 +1,22 @@
+#!/bin/bash
+# Installé sur le serveur de sauvegarde (/usr/local/bin). C'est la SEULE commande que la clé de csrv peut lancer.
+# Elle ajoute une archive, et ne peut ni lire, ni remplacer, ni supprimer les précédentes.
+set -euo pipefail
+umask 077
+DOSSIER="${DOSSIER:-/srv/sauvegardes}"
+MAX=$((2 * 1024 * 1024 * 1024))                # 2 Go par archive
+LIBRE_MIN=$((5 * 1024 * 1024))                 # garder 5 Go libres (en Ko)
+
+SOMME="${SSH_ORIGINAL_COMMAND:-}"
+[[ "$SOMME" =~ ^[0-9a-f]{64}$ ]] || { echo "Demande refusée" >&2; exit 1; }
+[ "$(df -Pk "$DOSSIER" | awk 'NR==2 {print $4}')" -gt "$LIBRE_MIN" ] || { echo "Disque presque plein" >&2; exit 1; }
+
+TMP=$(mktemp "$DOSSIER/.reception.XXXXXX")
+trap 'rm -f "$TMP"' EXIT
+head -c "$MAX" > "$TMP"
+[ "$(sha256sum "$TMP" | cut -d' ' -f1)" = "$SOMME" ] || { echo "Archive abîmée pendant l'envoi" >&2; exit 1; }
+
+# Le nom vient de l'horloge de CE serveur : l'expéditeur ne le choisit pas. ln échoue si le nom existe déjà.
+NOM="$(date -u +%Y-%m-%d_%H%M%S).tar"
+ln "$TMP" "$DOSSIER/$NOM"
+echo "Reçu : $NOM"

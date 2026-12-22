@@ -1,0 +1,12 @@
+[Unit]
+Description=Sauvegarde des bases de la plateforme
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=opc
+ExecStart=/bin/bash /srv/plateforme/sauvegarde/sauvegarder.sh
+TimeoutStartSec=15min
+Nice=10
