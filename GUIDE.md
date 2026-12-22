@@ -25,7 +25,7 @@ Internet ──► Caddy (HTTPS, :443) ──► appli1-auth / appli1-api ─┐
 | 6 | Durcissement et supervision (alertes si une sauvegarde échoue) | ✅ terminée |
 | 7 | Interface d'admin (DBeaver) par tunnel SSH | ✅ terminée |
 | 8 | Migration de Squadd et StrataQuest | plus tard |
-| 9 | Plan de reprise : faire tourner la plateforme sur le Mac si csrv tombe, puis revenir | plan |
+| 9 | Plan de reprise : faire tourner la plateforme sur le Mac si csrv tombe, puis revenir | en cours |
 
 Règle d'or : **Postgres n'est jamais exposé sur Internet.** Seul Caddy (ports 80 et 443) l'est.
 
@@ -1014,6 +1014,162 @@ git commit -m "Phase 7 : administration par tunnel SSH" && git push
 
 ---
 
+## Phase 9 — Reprise sur le Mac si csrv tombe
+
+**Objectif :** remettre les applis en ligne depuis le Mac, aux **mêmes adresses**, puis revenir sur csrv sans perdre ce qui a été écrit entre-temps.
+
+```
+visiteur ─► asrv :443 (relais) ══ tunnel SSH ══► Mac : Caddy ─► applis ─► Postgres
+```
+
+asrv transmet les octets sans les déchiffrer : le certificat HTTPS et les secrets restent sur le Mac.
+
+**Pourquoi pas Cloudflare Tunnel, prévu au départ ?** La solution durable oblige à confier tout le DNS du domaine à Cloudflare, mails compris. Avec asrv comme relais, une seule ligne DNS change. Limite : si csrv **et** asrv tombent ensemble, cette reprise ne marche pas.
+
+| Script (dossier `reprise/`) | Où | Rôle |
+|---|---|---|
+| `demarrer.sh` | Mac | Reconstruit la plateforme depuis une archive |
+| `tunnel.sh` | Mac | Relie le Mac au relais, se reconnecte seul, empêche la veille |
+| `relais.sh` | asrv | Ouvre ou ferme les ports 80 et 443 |
+| `revenir.sh` | csrv | Reprend les données du Mac, garde les anciennes bases renommées |
+| `nettoyer-mac.sh` | Mac | Efface la copie du Mac. Refuse de tourner sur un serveur |
+
+**La règle à ne jamais enfreindre : un seul serveur actif à la fois.** Si csrv et le Mac acceptent des écritures en même temps, on obtient deux versions des données, impossibles à fusionner.
+
+### 9.1 Publier les scripts
+Depuis le dossier `plateforme-csrv` du **Mac** :
+```bash
+scp -r reprise sauvegarde nouvelle-appli.sh GUIDE.md csrv:/srv/plateforme/
+```
+```bash
+scp reprise/relais.sh asrv:
+```
+Sur **csrv** :
+```bash
+cd /srv/plateforme && git add reprise/ sauvegarde/ nouvelle-appli.sh GUIDE.md && git status
+```
+```bash
+git commit -m "Phase 9 : reprise sur le Mac via un relais, et retour" && git push
+```
+
+### 9.2 Répétition, sans toucher à la production
+Sur le **Mac**, Docker Desktop ouvert. On part de GitHub, comme en vrai :
+```bash
+git clone https://github.com/xd4fyi/plateforme-csrv.git ~/plateforme-reprise && cd ~/plateforme-reprise
+```
+Recrée les deux fichiers de secrets **depuis ton gestionnaire de mots de passe**. Ne les copie pas depuis csrv : le jour de la panne, tu ne pourras pas.
+```bash
+nano .env
+```
+```bash
+nano apps/demo.env
+```
+Pour la répétition, remplace le domaine par une adresse qui ne sort pas du Mac :
+```bash
+sed -i '' 's/^DOMAINE=.*/DOMAINE=csrv.localhost/' .env apps/*.env && chmod 600 .env apps/*.env
+```
+Récupère la dernière archive sur asrv :
+```bash
+N=$(ssh asrv 'sudo ls /srv/sauvegardes | tail -1') && ssh asrv "sudo cat /srv/sauvegardes/$N" > "$N" && ls -lh "$N"
+```
+Démarre :
+```bash
+./reprise/demarrer.sh "$N"
+```
+✅ `Plateforme prête sur le Mac en … s`.
+```bash
+curl -sk https://demo-api.csrv.localhost/auth/v1/health; docker exec postgres psql -U postgres -d demo -c "SELECT texte FROM notes;"
+```
+✅ `GoTrue…`, puis « secret de Alice ». Tu viens de reconstruire la plateforme sans csrv.
+
+Efface cette copie avant la suite :
+```bash
+./reprise/nettoyer-mac.sh
+```
+
+### 9.3 Vraie bascule, chronométrée
+À faire quand `demo` est la seule appli. Note l'heure de départ.
+
+**a) Sur csrv : simuler la panne.** (Dans une vraie panne, saute cette étape.)
+```bash
+cd /srv/plateforme && sudo systemctl stop plateforme-sauvegarde.timer && ./sauvegarde/sauvegarder.sh && docker stop caddy
+```
+Ton téléphone va recevoir des alertes 🔴 dans les 10 minutes : c'est le comportement attendu.
+
+**b) Sur asrv : ouvrir le relais.**
+```bash
+sudo bash relais.sh ouvrir
+```
+
+**c) Chez OVH : basculer le DNS.** Zone DNS → entrée `*.csrv` → cible `<IP_ASRV>`, TTL 300.
+
+**d) Sur le Mac, terminal 1 : le tunnel.** À laisser ouvert, Mac branché et capot ouvert :
+```bash
+cd ~/plateforme-reprise && ./reprise/tunnel.sh
+```
+
+**e) Sur le Mac, terminal 2 : la plateforme.**
+```bash
+cd ~/plateforme-reprise && sed -i '' 's/^DOMAINE=.*/DOMAINE=csrv.<domaine>/' .env apps/*.env
+```
+```bash
+N=$(ssh asrv 'sudo ls /srv/sauvegardes | tail -1') && ssh asrv "sudo cat /srv/sauvegardes/$N" > "$N" && ./reprise/demarrer.sh "$N"
+```
+Le script attend le DNS avant de lancer Caddy : trop tôt, Let's Encrypt échouerait et bloquerait les certificats pendant une heure.
+
+**f) Vérifier depuis ton téléphone, en 4G ou 5G**, donc hors de ton réseau :
+`https://demo-api.csrv.<domaine>/auth/v1/health`
+✅ `GoTrue…`, sans alerte de sécurité. **Note l'heure : c'est ton temps de reprise (RTO).**
+
+**g) Écrire une donnée pendant la « panne »** :
+```bash
+docker exec postgres psql -U postgres -d demo -c "INSERT INTO notes (user_id, texte) SELECT id, 'écrite pendant la panne' FROM auth.users WHERE email = 'alice@example.com';"
+```
+
+Si la panne dure, sauvegarde aussi le Mac de temps en temps : `SAUVEGARDE_SSH=aucun ./sauvegarde/sauvegarder.sh`
+
+### 9.4 Retour sur csrv
+**a) Mac, terminal 1 :** `Ctrl+C` pour fermer le tunnel. Plus personne n'écrit nulle part : c'est ce qui rend le retour sûr.
+
+**b) Mac, terminal 2 :** exporter et envoyer.
+```bash
+SAUVEGARDE_SSH=aucun ./sauvegarde/sauvegarder.sh && scp "$(ls backups/*.tar | tail -1)" csrv:/tmp/retour.tar
+```
+
+**c) Sur csrv :** reprendre les données. Les anciennes bases sont renommées, pas effacées.
+```bash
+cd /srv/plateforme && docker start caddy && sleep 3 && ./reprise/revenir.sh /tmp/retour.tar
+```
+✅ `public.notes : 2`, puis `Retour terminé`.
+```bash
+docker exec postgres psql -U postgres -d demo -c "SELECT texte FROM notes;"
+```
+✅ « secret de Alice » **et** « écrite pendant la panne ».
+
+**d) Chez OVH :** remets la cible de `*.csrv` sur `<IP_PUBLIQUE>`.
+
+**e) Sur csrv :** relancer les sauvegardes.
+```bash
+sudo systemctl start plateforme-sauvegarde.timer && ./sauvegarde/sauvegarder.sh && rm /tmp/retour.tar
+```
+
+**f) Quand le DNS est revenu** (`dig +short demo-api.csrv.<domaine> @1.1.1.1` affiche `<IP_PUBLIQUE>`), sur **asrv** :
+```bash
+sudo bash relais.sh fermer
+```
+
+**g) Sur le Mac :** effacer la copie, qui contient des données et des secrets.
+```bash
+cd ~/plateforme-reprise && ./reprise/nettoyer-mac.sh
+```
+Supprime ensuite le dossier `~/plateforme-reprise` dans le Finder.
+
+⚠️ **Dans une vraie panne**, csrv peut redémarrer tout seul et recommencer à envoyer des archives **périmées** à asrv. Pour le retour, utilise donc toujours l'archive faite **sur le Mac**, jamais la dernière d'asrv.
+
+⚠️ **Leçon apprise sur le banc :** au premier essai du retour, l'API répondait `503` alors que le script annonçait « Prêt ». Elle avait redémarré avant que ses droits soient remis, et le script ne vérifiait que l'Auth. Il vérifie maintenant les deux.
+
+---
+
 ## Phases suivantes (le détail viendra au fur et à mesure)
 
 **Phase 5 — Deuxième destination.** Options, de la meilleure à la moins bonne :
@@ -1025,9 +1181,3 @@ Avec B2 : ajouter une **règle de cycle de vie « ne garder que la dernière ver
 Dans tous les cas, **chiffrement avant envoi** avec `age`, pour que l'hébergeur ne puisse pas lire tes données.
 
 **Phase 8 — Migration.** Squadd et StrataQuest passent de Supabase cloud à csrv (`pg_dump`, puis restauration, puis bascule des URL et des clés). Cela libère les deux places gratuites de Supabase.
-
-**Phase 9 — Plan de reprise sur le Mac.** Le Mac est en ARM comme csrv, donc les mêmes images tournent sans modification.
-- À préparer dès maintenant : les `.env` (les secrets) sauvegardés dans le gestionnaire de mots de passe, et un TTL DNS court (300 s).
-- Bascule : Docker (OrbStack ou Docker Desktop), `git clone` du dépôt, remise en place des `.env`, restauration de la dernière sauvegarde, `docker compose up -d`, puis **Cloudflare Tunnel** pour rendre le Mac joignable sans ouvrir de port sur la box. Il faut désactiver la mise en veille du Mac.
-- Retour sur csrv : couper le Mac, **sauvegarder depuis le Mac**, restaurer sur csrv, rebasculer le DNS. Les deux ne doivent jamais tourner en même temps.
-- Script `reprise.sh`, et **un exercice de bascule à blanc** pour mesurer le temps réel.

@@ -71,11 +71,12 @@ chmod 644 "caddy/sites/$APP.caddy"
 docker exec caddy caddy validate --config /etc/caddy/Caddyfile >/dev/null 2>&1 || { echo "Configuration Caddy invalide"; exit 1; }
 docker exec caddy caddy reload --config /etc/caddy/Caddyfile >/dev/null 2>&1
 
-echo "5/5 Démarrage du service Auth"
+echo "5/5 Démarrage d'Auth et de l'API"
 for i in $(seq 1 30); do
-  if docker exec caddy wget -qO- "http://$APP-auth:9999/health" >/dev/null 2>&1; then
+  if docker exec caddy wget -qO- "http://$APP-auth:9999/health" >/dev/null 2>&1 &&
+     docker exec caddy wget -qO- "http://$APP-rest:3000/" >/dev/null 2>&1; then
     echo "Prêt : https://$APP-api.$DOMAINE (clés dans $ENVF)"; exit 0
   fi
   sleep 2
 done
-echo "Auth ne répond pas. Voir : docker logs $APP-auth --tail 30"; exit 1
+echo "Auth ou API ne répond pas. Voir : docker logs $APP-auth --tail 30 ; docker logs $APP-rest --tail 30"; exit 1
