@@ -26,6 +26,7 @@ Internet ──► Caddy (HTTPS, :443) ──► appli1-auth / appli1-api ─┐
 | 7 | Interface d'admin (DBeaver) par tunnel SSH | ✅ terminée |
 | 8 | Migration de Squadd et StrataQuest | plus tard |
 | 9 | Plan de reprise : faire tourner la plateforme sur le Mac si csrv tombe, puis revenir | en cours |
+| 10 | Première vraie appli : le serveur du jeu Faux Frère, sans comptes | ✅ installée, reste 10.6 et 10.8 |
 
 Règle d'or : **Postgres n'est jamais exposé sur Internet.** Seul Caddy (ports 80 et 443) l'est.
 
@@ -604,7 +605,7 @@ Identique à Supabase, seules l'URL et la clé changent :
 import { createClient } from '@supabase/supabase-js'
 const supabase = createClient('https://demo-api.csrv.<domaine>', ANON_KEY)
 ```
-Fonctionnent : `supabase.auth` et `supabase.from(...)`. Pas encore installés : Storage, Realtime et Edge Functions.
+Fonctionnent : `supabase.auth` et `supabase.from(...)`. Pas encore installés : Storage, Realtime et Edge Functions. Pour un jeu sans comptes, voir la phase 10.
 
 ⚠️ **Leçons apprises** (trouvées sur un banc de test local, avant csrv) :
 - **CORS** : tout marchait avec `curl`, mais un navigateur aurait été refusé, car Auth n'autorisait pas l'en-tête `apikey`. `curl` ne vérifie pas le CORS, il ne peut donc pas révéler ce problème.
@@ -1167,6 +1168,144 @@ Supprime ensuite le dossier `~/plateforme-reprise` dans le Finder.
 ⚠️ **Dans une vraie panne**, csrv peut redémarrer tout seul et recommencer à envoyer des archives **périmées** à asrv. Pour le retour, utilise donc toujours l'archive faite **sur le Mac**, jamais la dernière d'asrv.
 
 ⚠️ **Leçon apprise sur le banc :** au premier essai du retour, l'API répondait `503` alors que le script annonçait « Prêt ». Elle avait redémarré avant que ses droits soient remis, et le script ne vérifiait que l'Auth. Il vérifie maintenant les deux.
+
+---
+
+## Phase 10 — Première vraie appli : le jeu Faux Frère ✅ installée le 24/12/2026
+
+**Bilan :**
+
+| Vérification sur csrv | Résultat obtenu |
+|---|---|
+| 8 parties complètes jouées par un robot depuis le Mac, de 3 à 16 téléphones | ✅ 7 380 vérifications, 0 ratée |
+| Lire les tables du jeu avec la clé publique | ✅ refusé (codes 404 et 406) |
+| S'inscrire | ✅ `signup_disabled` (code 422) |
+| Le compte du jeu tente d'entrer dans la base `demo` | ✅ `User does not have CONNECT privilege` |
+| Temps de réponse depuis le Mac | ✅ environ 50 ms |
+| Mémoire des deux conteneurs | ✅ 36 Mo |
+| Sauvegarde automatique de 21:40 UTC | ✅ 2 bases, reçue sur asrv |
+| Restauration dans `fauxfrere_essai` | ✅ mêmes fonctions que la vraie base, puis base d'essai supprimée |
+
+**Objectif :** permettre à des amis de jouer ensemble, chacun sur son téléphone, sans créer de compte et sans qu'un téléphone puisse tricher.
+
+```
+téléphones ──► https://fauxfrere-api.csrv.<domaine>/rest/v1/rpc/…
+                 └── 4 fonctions : creer, rejoindre, etat, agir ──► schéma privé "jeu" (salles, joueurs)
+```
+
+**Glossaire express :**
+- **RPC** (*Remote Procedure Call*) : l'appli appelle une fonction de la base au lieu de lire une table. PostgREST expose chaque fonction du schéma `public` à l'adresse `/rest/v1/rpc/<nom>`.
+- **`SECURITY DEFINER`** : la fonction s'exécute avec les droits de son propriétaire, pas de celui qui l'appelle. Elle peut donc lire des tables que le téléphone, lui, ne voit pas.
+- **`search_path` figé** : une fonction `SECURITY DEFINER` doit fixer où elle cherche ses tables. Sinon, quelqu'un pourrait lui faire utiliser une fausse table du même nom.
+- **Interrogation régulière** (*polling*) : sans Realtime, chaque téléphone demande toutes les 1 à 2 secondes si quelque chose a changé.
+
+**Pourquoi des fonctions plutôt que des tables avec RLS, comme en phase 3 ?** La RLS filtre des **lignes**. Ici, il faut cacher des **colonnes** selon le moment : le rôle d'un joueur est secret, puis visible quand il est éliminé. Une seule fonction, `jeu.vue`, décide de tout ce qu'un téléphone reçoit. C'est plus simple à relire et à tester.
+
+**Pourquoi pas de comptes ?** Une soirée ne mérite pas une inscription. Chaque téléphone tire au hasard un secret de 128 bits, et la base n'en garde que l'empreinte SHA-256.
+
+### 10.1 Créer l'appli
+Sur csrv :
+```bash
+cd /srv/plateforme && ./nouvelle-appli.sh fauxfrere
+```
+✅ `Prêt : https://fauxfrere-api.csrv.<domaine>`.
+
+Le jeu n'utilise pas Auth, on ferme donc les inscriptions tout de suite :
+```bash
+sed -i 's/^DISABLE_SIGNUP=.*/DISABLE_SIGNUP=true/' apps/fauxfrere.env && ./nouvelle-appli.sh fauxfrere
+```
+
+### 10.2 Alléger le journal
+Une partie à 10 téléphones, c'est jusqu'à 10 requêtes par seconde, donc autant de lignes de journal. On n'enregistre pas celles de `etat`, les autres restent :
+```bash
+sed -i '/import journal/a\	@etat path /rest/v1/rpc/etat\n	log_skip @etat' caddy/sites/fauxfrere.caddy
+```
+Ne lance la commande qu'une fois, puis vérifie et recharge :
+```bash
+docker exec caddy caddy validate --config /etc/caddy/Caddyfile && docker exec caddy caddy reload --config /etc/caddy/Caddyfile
+```
+⚠️ `nouvelle-appli.sh` réécrit ce fichier : refais cette étape si tu le relances.
+
+### 10.3 Installer les règles du jeu
+Le fichier SQL est dans le dossier du jeu, pas dans ce dépôt. Depuis ce dossier, sur le **Mac** :
+```bash
+ssh csrv 'docker exec -i postgres psql -U postgres -v ON_ERROR_STOP=1 -q -d fauxfrere' < serveur/faux-frere.sql
+```
+✅ Aucune ligne `ERROR`. Le fichier peut être relancé sans danger : tout est dans une transaction, donc une erreur annule l'ensemble.
+
+**Raccourci :** `./serveur/installer.sh`, dans le dossier du jeu, enchaîne 10.1 à 10.4. C'est lui qui a servi le 24/12.
+
+### 10.4 Tester avec de vraies parties
+Toujours depuis le dossier du jeu, sur le **Mac** :
+```bash
+CLE=$(ssh csrv "grep '^ANON_KEY=' /srv/plateforme/apps/fauxfrere.env | cut -d= -f2-") node serveur/tester.mjs https://fauxfrere-api.csrv.<domaine>/rest/v1
+```
+✅ `0 ratées`. À chaque étape, le robot fouille tout ce que reçoit chaque téléphone, à la recherche du mot ou du rôle d'un autre. Il efface ses parties à la fin.
+
+### 10.5 Vérifier les portes
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' https://fauxfrere-api.csrv.<domaine>/rest/v1/salles
+```
+✅ `404` : la table n'existe pas pour l'API, puisque le schéma `jeu` n'est pas exposé.
+
+Sur csrv, le cloisonnement avec les autres applis :
+```bash
+docker exec -e PGPASSWORD="$(grep '^API_DB_PASSWORD=' apps/fauxfrere.env | cut -d= -f2-)" postgres psql -h postgres -U fauxfrere_api -d demo -c "SELECT 1"
+```
+✅ `User does not have CONNECT privilege`.
+
+### 10.6 Surveiller l'adresse (à faire)
+Comme pour chaque nouvelle appli (voir 6.8). Sur **asrv** :
+```bash
+sudo sed -i 's#^URLS=.*#URLS="https://demo-api.csrv.<domaine>/auth/v1/health https://fauxfrere-api.csrv.<domaine>/auth/v1/health"#' /etc/plateforme-alertes.env
+```
+```bash
+sudo systemctl start plateforme-alertes.service; sudo journalctl -u plateforme-alertes.service -n 6 --no-pager
+```
+✅ `ok` pour `demo-api…` et `fauxfrere-api…`.
+
+### 10.7 Vérifier la sauvegarde
+Rien à configurer : `sauvegarder.sh` prend toutes les bases. Après la prochaine exécution, sur csrv :
+```bash
+tar tf "$(ls backups/*.tar | tail -1)"
+```
+✅ `fauxfrere.dump` est dans la liste. Essaie ensuite une restauration, comme en 4.6 :
+```bash
+./sauvegarde/restaurer.sh "$(ls backups/*.tar | tail -1)" fauxfrere
+```
+```bash
+docker exec postgres psql -U postgres -c "DROP DATABASE fauxfrere_essai;"
+```
+
+### 10.8 Sauvegarder les secrets (à faire)
+Copie le contenu de `apps/fauxfrere.env` dans ton gestionnaire de mots de passe, comme en 3.9. Sans lui, la clé publique déjà livrée dans l'app ne marcherait plus après une reprise (phase 9).
+
+### 10.9 Commiter
+Sur csrv :
+```bash
+cd /srv/plateforme && git add caddy/sites/fauxfrere.caddy GUIDE.md && git status
+```
+✅ Deux fichiers, aucun `.env`.
+```bash
+git commit -m "Phase 10 : première vraie appli, un jeu sans comptes (RPC, schéma privé)" && git push
+```
+
+### Données personnelles
+Le jeu enregistre seulement les prénoms ou surnoms tapés par les joueurs. Une salle inactive depuis plus de 12 heures est effacée à la création de la suivante. Une copie peut rester dans les sauvegardes, 24 heures sur csrv et jusqu'à 14 jours sur asrv : à indiquer dans la fiche de confidentialité des stores.
+
+### Refaire la même chose pour un autre jeu
+1. `./nouvelle-appli.sh <nom>`, puis fermer les inscriptions si le jeu n'a pas de comptes.
+2. Tables dans un schéma privé, jamais dans `public`.
+3. Quelques fonctions `SECURITY DEFINER` avec `search_path` figé, ouvertes à `anon` seulement (`REVOKE … FROM PUBLIC`, puis `GRANT … TO anon`).
+4. Le serveur décide de tout. Le téléphone affiche.
+5. Un robot qui joue **et qui triche**, avant de mettre en ligne.
+
+**La limite :** interroger la base chaque seconde convient à un jeu qui avance par étapes. Un jeu d'action en direct aura besoin d'un vrai service temps réel.
+
+⚠️ **Leçons apprises** (sur un banc local, avant csrv) :
+- **En PL/pgSQL, `IF n < CASE … THEN … END THEN`** est une erreur de syntaxe : le premier `THEN` ferme le `IF`. Il faut mettre le `CASE` entre parenthèses.
+- **Un compteur peut trahir un secret.** « 6 sur 6 ont choisi » alors que la nuit continue révélait que les deux intrus n'étaient pas d'accord. Le serveur n'annonce donc jamais que tout le monde a répondu.
+- **Les doubles appuis** faisaient craindre une étape sautée. Chaque action indique l'étape où elle a été faite, et le serveur ignore celles qui arrivent en retard.
 
 ---
 
