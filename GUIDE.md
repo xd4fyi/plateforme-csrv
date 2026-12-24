@@ -26,7 +26,7 @@ Internet ──► Caddy (HTTPS, :443) ──► appli1-auth / appli1-api ─┐
 | 7 | Interface d'admin (DBeaver) par tunnel SSH | ✅ terminée |
 | 8 | Migration de Squadd et StrataQuest | plus tard |
 | 9 | Plan de reprise : faire tourner la plateforme sur le Mac si csrv tombe, puis revenir | en cours |
-| 10 | Première vraie appli : le serveur du jeu Faux Frère, sans comptes | ✅ installée, reste 10.6 et 10.8 |
+| 10 | Première vraie appli : le serveur du jeu Faux Frère, sans comptes | ✅ terminée |
 
 Règle d'or : **Postgres n'est jamais exposé sur Internet.** Seul Caddy (ports 80 et 443) l'est.
 
@@ -1171,7 +1171,7 @@ Supprime ensuite le dossier `~/plateforme-reprise` dans le Finder.
 
 ---
 
-## Phase 10 — Première vraie appli : le jeu Faux Frère ✅ installée le 24/12/2026
+## Phase 10 — Première vraie appli : le jeu Faux Frère ✅ terminée le 24/12/2026
 
 **Bilan :**
 
@@ -1185,6 +1185,7 @@ Supprime ensuite le dossier `~/plateforme-reprise` dans le Finder.
 | Mémoire des deux conteneurs | ✅ 36 Mo |
 | Sauvegarde automatique de 21:40 UTC | ✅ 2 bases, reçue sur asrv |
 | Restauration dans `fauxfrere_essai` | ✅ mêmes fonctions que la vraie base, puis base d'essai supprimée |
+| Surveillance depuis asrv | ✅ `ok` pour `demo-api…` et `fauxfrere-api…` |
 
 **Objectif :** permettre à des amis de jouer ensemble, chacun sur son téléphone, sans créer de compte et sans qu'un téléphone puisse tricher.
 
@@ -1254,7 +1255,7 @@ docker exec -e PGPASSWORD="$(grep '^API_DB_PASSWORD=' apps/fauxfrere.env | cut -
 ```
 ✅ `User does not have CONNECT privilege`.
 
-### 10.6 Surveiller l'adresse (à faire)
+### 10.6 Surveiller l'adresse
 Comme pour chaque nouvelle appli (voir 6.8). Sur **asrv** :
 ```bash
 sudo sed -i 's#^URLS=.*#URLS="https://demo-api.csrv.<domaine>/auth/v1/health https://fauxfrere-api.csrv.<domaine>/auth/v1/health"#' /etc/plateforme-alertes.env
@@ -1277,8 +1278,8 @@ tar tf "$(ls backups/*.tar | tail -1)"
 docker exec postgres psql -U postgres -c "DROP DATABASE fauxfrere_essai;"
 ```
 
-### 10.8 Sauvegarder les secrets (à faire)
-Copie le contenu de `apps/fauxfrere.env` dans ton gestionnaire de mots de passe, comme en 3.9. Sans lui, la clé publique déjà livrée dans l'app ne marcherait plus après une reprise (phase 9).
+### 10.8 Sauvegarder les secrets
+Le fichier est sur csrv, dans `/srv/plateforme/apps/`. Copie son contenu dans ton gestionnaire de mots de passe, comme en 3.9. Sans lui, la clé publique déjà livrée dans l'app ne marcherait plus après une reprise (phase 9).
 
 ### 10.9 Commiter
 Sur csrv :
